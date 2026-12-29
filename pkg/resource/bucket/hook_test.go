@@ -26,6 +26,7 @@ import (
 	svcsdk "github.com/aws/aws-sdk-go-v2/service/s3"
 	svcsdktypes "github.com/aws/aws-sdk-go-v2/service/s3/types"
 
+	ackerr "github.com/aws-controllers-k8s/runtime/pkg/errors"
 	ackmetrics "github.com/aws-controllers-k8s/runtime/pkg/metrics"
 
 	svcapitypes "github.com/aws-controllers-k8s/s3-controller/apis/v1alpha1"
@@ -437,4 +438,142 @@ func Test_addCreateBucketTags(t *testing.T) {
 	addCreateBucketTags(r.ko, input2)
 	assert.Equal(svcsdktypes.BucketLocationConstraint("eu-west-1"), input2.CreateBucketConfiguration.LocationConstraint)
 	assert.Len(input2.CreateBucketConfiguration.Tags, 2)
+}
+
+// newListBucketsClient returns a mocked client that answers each ListBuckets
+// call with the next entry of pages and records the inputs it received. Other
+// operations keep the defaults of newMockedSDKClient.
+func newListBucketsClient(pages []opResult) (*svcsdk.Client, *[]svcsdk.ListBucketsInput) {
+	calls := &[]svcsdk.ListBucketsInput{}
+	mockInitialize := smithymiddleware.InitializeMiddlewareFunc(
+		"mockListBuckets",
+		func(
+			ctx context.Context,
+			in smithymiddleware.InitializeInput,
+			next smithymiddleware.InitializeHandler,
+		) (smithymiddleware.InitializeOutput, smithymiddleware.Metadata, error) {
+			input, ok := in.Parameters.(*svcsdk.ListBucketsInput)
+			if !ok {
+				return next.HandleInitialize(ctx, in)
+			}
+			*calls = append(*calls, *input)
+			if len(*calls) > len(pages) {
+				return smithymiddleware.InitializeOutput{}, smithymiddleware.Metadata{},
+					errors.New("unexpected extra ListBuckets call")
+			}
+			page := pages[len(*calls)-1]
+			return smithymiddleware.InitializeOutput{Result: page.output}, smithymiddleware.Metadata{}, page.err
+		},
+	)
+
+	client := svcsdk.New(newMockedSDKClient(nil).Options(), func(o *svcsdk.Options) {
+		o.APIOptions = append(o.APIOptions, func(stack *smithymiddleware.Stack) error {
+			return stack.Initialize.Add(mockInitialize, smithymiddleware.Before)
+		})
+	})
+	return client, calls
+}
+
+func listBucketsPage(token *string, names ...string) opResult {
+	out := &svcsdk.ListBucketsOutput{ContinuationToken: token}
+	for i := range names {
+		out.Buckets = append(out.Buckets, svcsdktypes.Bucket{Name: &names[i]})
+	}
+	return opResult{output: out}
+}
+
+// Test_customFindBucket_GeneralPurpose covers
+// aws-controllers-k8s/community#3241: S3 rejects unpaginated ListBuckets calls
+// in accounts with a general purpose bucket quota above 10,000, so every call
+// must set MaxBuckets.
+func Test_customFindBucket_GeneralPurpose(t *testing.T) {
+	const name = "my-bucket"
+
+	tests := []struct {
+		name      string
+		pages     []opResult
+		wantCalls int
+		wantErr   error
+		wantCode  string
+	}{
+		{
+			name:      "found on first page stops paginating",
+			pages:     []opResult{listBucketsPage(strPtr("next"), name, "my-bucket-2")},
+			wantCalls: 1,
+		},
+		{
+			name: "found on second page",
+			pages: []opResult{
+				listBucketsPage(strPtr("next"), "my-bucket-1"),
+				listBucketsPage(nil, name),
+			},
+			wantCalls: 2,
+		},
+		{
+			name:      "only a longer name matches the prefix",
+			pages:     []opResult{listBucketsPage(nil, "my-bucket-2")},
+			wantCalls: 1,
+			wantErr:   ackerr.NotFound,
+		},
+		{
+			name:      "no buckets",
+			pages:     []opResult{listBucketsPage(nil)},
+			wantCalls: 1,
+			wantErr:   ackerr.NotFound,
+		},
+		{
+			name:      "NoSuchBucket is NotFound",
+			pages:     []opResult{{err: apiErr("NoSuchBucket")}},
+			wantCalls: 1,
+			wantErr:   ackerr.NotFound,
+		},
+		{
+			name: "error on a later page is returned",
+			pages: []opResult{
+				listBucketsPage(strPtr("next"), "my-bucket-1"),
+				{err: apiErr("AccessDenied")},
+			},
+			wantCalls: 2,
+			wantCode:  "AccessDenied",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client, calls := newListBucketsClient(tt.pages)
+			rm := &resourceManager{sdkapi: client, metrics: ackmetrics.NewMetrics("s3")}
+
+			latest, err := rm.customFindBucket(context.Background(), newBucketResource(name))
+
+			switch {
+			case tt.wantErr != nil:
+				require.ErrorIs(t, err, tt.wantErr)
+				assert.Nil(t, latest)
+			case tt.wantCode != "":
+				var awsErr smithy.APIError
+				require.ErrorAs(t, err, &awsErr)
+				assert.Equal(t, tt.wantCode, awsErr.ErrorCode())
+				assert.Nil(t, latest)
+			default:
+				require.NoError(t, err)
+				require.NotNil(t, latest)
+				assert.Equal(t, name, *latest.ko.Spec.Name)
+			}
+
+			require.Len(t, *calls, tt.wantCalls)
+			for i, call := range *calls {
+				require.NotNil(t, call.MaxBuckets)
+				assert.Equal(t, listBucketsPageSize, *call.MaxBuckets)
+				require.NotNil(t, call.Prefix)
+				assert.Equal(t, name, *call.Prefix)
+				assert.Nil(t, call.BucketRegion)
+				if i == 0 {
+					assert.Nil(t, call.ContinuationToken)
+				} else {
+					require.NotNil(t, call.ContinuationToken)
+					assert.Equal(t, "next", *call.ContinuationToken)
+				}
+			}
+		})
+	}
 }

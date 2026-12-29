@@ -95,6 +95,10 @@ const (
 
 const ErrSyncingPutProperty = "Error syncing property '%s'"
 
+// listBucketsPageSize is the page size used when looking up a general-purpose
+// bucket with ListBuckets.
+const listBucketsPageSize int32 = 1000
+
 // validateDirectoryBucketSpec validates that no unsupported fields are set for directory buckets.
 // Returns a terminal error if unsupported fields are specified.
 func validateDirectoryBucketSpec(ko *svcapitypes.Bucket) error {
@@ -198,22 +202,35 @@ func (rm *resourceManager) customFindBucket(
 			return nil, ackerr.NotFound
 		}
 	} else {
-		// Use ListBuckets for general-purpose buckets
-		input := &svcsdk.ListBucketsInput{}
-		resp, err := rm.sdkapi.ListBuckets(ctx, input)
-		rm.metrics.RecordAPICall("READ_MANY", "ListBuckets", err)
-		if err != nil {
-			var awsErr smithy.APIError
-			if errors.As(err, &awsErr) && awsErr.ErrorCode() == "NoSuchBucket" {
-				return nil, ackerr.NotFound
-			}
-			return nil, err
+		// Use ListBuckets for general-purpose buckets. The call must be
+		// paginated: S3 rejects unpaginated ListBuckets requests in accounts
+		// with a general purpose bucket quota above 10,000. Prefix keeps the
+		// result small, but it can also match longer names, so the name is
+		// still compared exactly.
+		input := &svcsdk.ListBucketsInput{
+			MaxBuckets: aws.Int32(listBucketsPageSize),
+			Prefix:     aws.String(bucketName),
 		}
-
 		found := false
-		for _, bucket := range resp.Buckets {
-			if bucket.Name != nil && *bucket.Name == bucketName {
-				found = true
+
+		paginator := svcsdk.NewListBucketsPaginator(rm.sdkapi, input)
+		for paginator.HasMorePages() {
+			resp, err := paginator.NextPage(ctx)
+			rm.metrics.RecordAPICall("READ_MANY", "ListBuckets", err)
+			if err != nil {
+				var awsErr smithy.APIError
+				if errors.As(err, &awsErr) && awsErr.ErrorCode() == "NoSuchBucket" {
+					return nil, ackerr.NotFound
+				}
+				return nil, err
+			}
+			for _, bucket := range resp.Buckets {
+				if bucket.Name != nil && *bucket.Name == bucketName {
+					found = true
+					break
+				}
+			}
+			if found {
 				break
 			}
 		}
