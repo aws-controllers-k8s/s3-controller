@@ -46,8 +46,23 @@ class Bucket:
 def get_bucket(s3_resource, bucket_name: str):
     return s3_resource.Bucket(bucket_name)
 
+# IDs of the availability zones where S3 supports directory buckets.
+# DescribeAvailabilityZones does not tell which ones do:
+# https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-express-Endpoints.html
+DIRECTORY_BUCKET_ZONE_IDS = [
+    "afs1-az1", "ape1-az1", "apne1-az1", "apne1-az4", "apne2-az3", "apne3-az3",
+    "aps1-az1", "aps1-az3", "aps2-az2", "apse1-az1", "apse2-az1", "apse3-az1",
+    "apse4-az2", "apse7-az1", "cac1-az1", "euc1-az1", "euc1-az2", "eun1-az1",
+    "eun1-az2", "eun1-az3", "eus1-az3", "euw1-az1", "euw1-az3", "euw2-az1",
+    "euw3-az1", "ilc1-az1", "sae1-az1", "use1-az4", "use1-az5", "use1-az6",
+    "use2-az1", "use2-az2", "usw1-az1", "usw2-az1", "usw2-az3", "usw2-az4",
+]
+
 def get_availability_zone() -> tuple[str, str]:
     """Retrieve an available availability zone for directory bucket creation.
+
+    Zone names map to different zone IDs in each AWS account, so the first zone
+    of a region supports directory buckets in some accounts only.
     
     Returns:
         tuple[str, str]: A tuple containing (zone_name, zone_id) where:
@@ -66,6 +81,10 @@ def get_availability_zone() -> tuple[str, str]:
                 {
                     'Name': 'state',
                     'Values': ['available']
+                },
+                {
+                    'Name': 'zone-id',
+                    'Values': DIRECTORY_BUCKET_ZONE_IDS
                 }
             ]
         )
@@ -73,7 +92,7 @@ def get_availability_zone() -> tuple[str, str]:
         availability_zones = response.get('AvailabilityZones', [])
         
         if not availability_zones:
-            raise Exception(f"No available availability zones found in region {region}")
+            raise Exception(f"No availability zone that supports directory buckets found in region {region}")
         
         # Return the first available zone's name and ID
         az_name = availability_zones[0]['ZoneName']
