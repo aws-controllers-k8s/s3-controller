@@ -236,6 +236,23 @@ def create_namespace_bucket(namespace_value: str, resource_file_name: str = "buc
 
     return Bucket(ref, resource_name, resource_data)
 
+def wait_until_reconciled(bucket: Bucket, wait_periods: int = 24, period_length: int = 5):
+    """Wait until the controller has reconciled the spec in bucket.resource_data.
+
+    Right after a change, ACK.ResourceSynced is still True for the previous spec,
+    so its observedGeneration is compared with the generation of the new one.
+    The condition's lastTransitionTime is not enough: a reconcile of the previous
+    spec may still be running when the spec changes.
+    """
+    generation = bucket.resource_data["metadata"]["generation"]
+    synced = None
+    for _ in range(wait_periods):
+        synced = k8s.get_resource_condition(bucket.ref, condition.CONDITION_TYPE_RESOURCE_SYNCED)
+        if synced is not None and synced["status"] == "True" and synced.get("observedGeneration", 0) >= generation:
+            return
+        time.sleep(period_length)
+    pytest.fail(f"generation {generation} of bucket {bucket.resource_name} was not reconciled: {synced}")
+
 def replace_bucket_spec(bucket: Bucket, resource_file_name: str, additional_replacements: dict = None):
     resource_data = load_bucket_resource(resource_file_name, bucket.resource_name, additional_replacements)
     
@@ -245,6 +262,8 @@ def replace_bucket_spec(bucket: Bucket, resource_file_name: str, additional_repl
     bucket.resource_data = k8s.replace_custom_resource(bucket.ref, bucket.resource_data)
 
     time.sleep(MODIFY_WAIT_AFTER_SECONDS)
+    # The fixed wait is too short when the controller is far from the region.
+    wait_until_reconciled(bucket)
 
 def delete_bucket(bucket: Bucket):
     if not k8s.get_resource_exists(bucket.ref):
