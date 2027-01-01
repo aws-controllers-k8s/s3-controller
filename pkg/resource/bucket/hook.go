@@ -484,7 +484,8 @@ func (rm *resourceManager) addPutFieldsToSpec(
 			return err
 		}
 	}
-	if getEncryptionResponse.ServerSideEncryptionConfiguration.Rules != nil {
+	if getEncryptionResponse != nil && getEncryptionResponse.ServerSideEncryptionConfiguration != nil &&
+		getEncryptionResponse.ServerSideEncryptionConfiguration.Rules != nil {
 		ko.Spec.Encryption = rm.setResourceEncryption(r, getEncryptionResponse)
 	} else {
 		ko.Spec.Encryption = nil

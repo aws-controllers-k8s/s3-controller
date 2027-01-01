@@ -312,6 +312,27 @@ func Test_addPutFieldsToSpec_ABACUnset(t *testing.T) {
 	require.Nil(ko.Spec.Abac)
 }
 
+// Test_addPutFieldsToSpec_EncryptionNotFound covers
+// aws-controllers-k8s/community#3242. S3 gives every bucket a default
+// encryption, but other implementations of the API may answer
+// GetBucketEncryption with ServerSideEncryptionConfigurationNotFoundError.
+func Test_addPutFieldsToSpec_EncryptionNotFound(t *testing.T) {
+	require := require.New(t)
+
+	r := newBucketResource("my-bucket")
+	rm := &resourceManager{
+		sdkapi: newMockedSDKClient(map[string]opResult{
+			"GetBucketEncryption": {err: apiErr("ServerSideEncryptionConfigurationNotFoundError")},
+		}),
+		metrics: ackmetrics.NewMetrics("s3"),
+	}
+
+	ko := r.ko.DeepCopy()
+	ko.Spec.Encryption = &svcapitypes.ServerSideEncryptionConfiguration{}
+	require.NoError(rm.addPutFieldsToSpec(context.Background(), r, ko))
+	require.Nil(ko.Spec.Encryption)
+}
+
 // Test_syncABAC_SkipsWhenStatusUnset verifies that a desired resource with no
 // ABAC status does not issue a PutBucketAbac call. The status is late-initialized
 // from GetBucketAbac rather than defaulted locally, so on the reconcile pass
